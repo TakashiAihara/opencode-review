@@ -15,7 +15,7 @@ on:
         description: opencode release to review with, as 1.Y.Z
         type: string
         # It changes only when someone edits this line: a new upstream release does not move it.
-        # 2.x has not been run with this workflow; its run command takes different flags.
+        # 2.x has not been run with this workflow.
         default: 1.19.5
     secrets:
       # Not required: fork and Dependabot runs pass it empty, and the job's if skips them.
@@ -164,11 +164,12 @@ jobs:
           installed=$("$dir/opencode" --version)
           [ "$installed" = "$VERSION" ] || { echo "::error::Installed opencode reports $installed, not $VERSION"; exit 1; }
           echo "$dir" >> "$GITHUB_PATH"
-      # opencode only writes its reply here; the next step posts it. It gets no GitHub token.
-      # stdin is closed because opencode run waits on an open one without printing anything
-      # (1.19.5).
+      # opencode only writes its events here; the next step posts the reply. It gets no GitHub
+      # token. The default format prints every remark the model makes on the way, not only its
+      # last reply, so the events are kept apart as JSON. stdin is /dev/null because opencode run
+      # waits on an open one without printing anything (1.19.5).
       - name: Review with opencode
-        run: opencode run --model "$MODEL" "$PROMPT" < /dev/null > "$RUNNER_TEMP/opencode-review-reply.txt"
+        run: opencode run --format json --model "$MODEL" "$PROMPT" < /dev/null > "$RUNNER_TEMP/opencode-review-events.jsonl"
         env:
           # opencode keeps its database and log under the data directory and reads a global
           # config from the config directory. Directories of this run's own let the collect
@@ -229,23 +230,30 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MODEL: ${{ inputs.model }}
-          REPLY: ${{ runner.temp }}/opencode-review-reply.txt
+          EVENTS: ${{ runner.temp }}/opencode-review-events.jsonl
           DIFF: ${{ runner.temp }}/opencode-review/pr.diff
         run: |
           # Holds the model so that reviews of one PR by several models do not drop each other's findings.
           marker="<!-- opencode-review $MODEL -->"
-          extracted=$(jq -Rrs 'sub("^[^{]*\\{"; "{") | sub("\\}[^}]*$"; "}")' "$REPLY")
+          reply=$(jq -rRn '[inputs | fromjson? | objects | select(.type == "text") | .part.text] | last // ""' "$EVENTS")
+          extracted=$(jq -Rrs 'sub("^[^{]*\\{"; "{") | sub("\\}[^}]*$"; "}")' <<< "$reply")
 
-          if ! jq -e '
-            type == "object"
-            and (.findings | type) == "array"
-            and all(.findings[]; (.path | type) == "string" and (.line | type) == "number" and (.body | type) == "string")
+          if ! jq -es '
+            length == 1 and (.[0]
+              | type == "object"
+              and (.findings | type) == "array"
+              and all(.findings[]; (.path | type) == "string" and (.line | type) == "number" and (.body | type) == "string"))
           ' <<< "$extracted" > /dev/null 2>&1; then
             # Not posted: a model cut off at its output limit leaves only its opening remark
             # here and opencode still exits 0 (1.19.5), so the text is not known to be a review.
             printf '%s %s の返答が指摘の形でないため投稿していない\n' "${HEAD_SHA:0:7}" "$MODEL" >> "$GITHUB_STEP_SUMMARY"
             echo "::error::The reply is not the findings JSON the prompt asks for; nothing was posted. The reply:"
-            cat "$REPLY"
+            # The PR's text can steer the reply, and a line of it starting with :: would
+            # otherwise run as a workflow command.
+            token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+            echo "::stop-commands::$token"
+            printf '%s\n' "$reply"
+            echo "::$token::"
             exit 1
           fi
 
@@ -253,6 +261,8 @@ jobs:
             $0 ~ /^diff --git / && !inhunk { path = ""; next }
             !inhunk && $0 ~ /^\+\+\+ / {
               path = substr($0, 1, 6) == "+++ b/" ? substr($0, 7) : ""
+              # git ends the header with a tab when the path holds a space.
+              sub(/\t$/, "", path)
               next
             }
             !inhunk && $0 ~ /^@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@/ {
@@ -288,17 +298,19 @@ jobs:
           ' "$DIFF" | jq -Rsc 'split("\n") | map(select(length > 0) | capture("^(?<path>.*)\\t(?<line>[0-9]+)$") | {path: .path, line: (.line | tonumber)})')
 
           # What this reviewer already said: its inline comments that are not outdated, and the
-          # findings off the diff that its earlier reviews list in their bodies. The marker is
-          # matched here, not in gh's filter, which takes no arguments.
+          # findings off the diff that its earlier reviews list in their bodies. Only what the
+          # workflow's own token posted counts: anyone can comment on a public PR, and a copied
+          # marker would otherwise hide findings. The marker is matched here, not in gh's
+          # filter, which takes no arguments.
           # shortcut: a finding's own text holding a "- `path:line` " item is read as one more
           # earlier finding; give the list a stricter form if that ever drops a real one.
-          comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[] | {path, line, body, outdated: (has("position") and .position == null)} | @json')
-          reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[] | {body} | @json')
+          comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[] | {path, line, body, user: .user.login, outdated: (has("position") and .position == null)} | @json')
+          reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[] | {body, user: .user.login} | @json')
           existing_json=$(jq -sc --arg marker "$marker" '
             map(
-              select((.body // "") | contains($marker))
+              select(.user == "github-actions[bot]" and ((.body // "") | contains($marker)))
               | if has("path") then select(.line != null and (.outdated | not)) | {path, line}
-                else .body | scan("- `([^`\\n]+):([0-9]+)` ") | {path: .[0], line: (.[1] | tonumber)}
+                else .body | scan("- `([^`\\n]+):([0-9]+)` ") | {path: .[0], line: (.[1] | tonumber), listed: true}
                 end
             )
           ' <<< "$comments"$'\n'"$reviews")
@@ -317,12 +329,16 @@ jobs:
             | ($diff[0]) as $diff_data
             | ($existing[0]) as $existing_data
             | ($diff_data | map({key: key, value: true}) | from_entries) as $ondiff
-            | ($existing_data | map({key: key, value: true}) | from_entries) as $seen
+            | ($existing_data | map(select(.listed | not) | {key: key, value: true}) | from_entries) as $commented
+            | ($existing_data | map(select(.listed) | {key: key, value: true}) | from_entries) as $listed
+            # A line an earlier body listed is skipped only while it is still off the diff: once
+            # the PR changes that line, what is there is new code.
             | [
                 $reply_data.findings[]
                 | . as $f
-                | select(($seen[($f | key)] // false) | not)
-                | $f + {inline: ($ondiff[($f | key)] // false)}
+                | ($ondiff[($f | key)] // false) as $on
+                | select((($commented[($f | key)] // false) or (($on | not) and ($listed[($f | key)] // false))) | not)
+                | $f + {inline: $on}
               ] as $remaining
             | ($remaining | map(select(.inline))) as $inline
             | ($remaining | map(select(.inline | not))) as $offdiff
@@ -364,19 +380,26 @@ jobs:
 
           IFS=$'\t' read -r total remaining_count inline_count offdiff_count repeated_count <<< "$(jq -r '[.total, .remaining, .inline, .offdiff, .repeated] | @tsv' <<< "$analysis")"
           if [ "$total" = 0 ]; then
-            printf '%s %s 指摘なし\n' "${HEAD_SHA:0:7}" "$MODEL" >> "$GITHUB_STEP_SUMMARY"
+            summary="${HEAD_SHA:0:7} $MODEL 指摘なし"
           else
-            printf '%s %s 行コメント %s 件 / diff の外 %s 件 / 既出で省略 %s 件\n' "${HEAD_SHA:0:7}" "$MODEL" "$inline_count" "$offdiff_count" "$repeated_count" >> "$GITHUB_STEP_SUMMARY"
+            summary="${HEAD_SHA:0:7} $MODEL 行コメント $inline_count 件 / diff の外 $offdiff_count 件 / 既出で省略 $repeated_count 件"
           fi
 
-          [ "$remaining_count" != 0 ] || exit 0
+          [ "$remaining_count" != 0 ] || { echo "$summary" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
 
           payload=$(jq -c '.payload' <<< "$analysis")
           fallback=$(jq -c '.fallback' <<< "$analysis")
-          if printf '%s' "$payload" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input -; then
-            exit 0
+          err=$(mktemp)
+          if ! printf '%s' "$payload" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input - 2> "$err"; then
+            cat "$err" >&2
+            # Only a refusal is answered with a second post: after any other failure the first
+            # review may have been posted.
+            grep -q 'HTTP 422' "$err" || exit 1
+            echo "::warning::GitHub refused the inline comments; the findings go in the review body instead."
+            printf '%s' "$fallback" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input -
+            summary="${HEAD_SHA:0:7} $MODEL GitHub が行コメントを受け付けず、$remaining_count 件を review の本文に並べた"
           fi
-          printf '%s' "$fallback" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input -
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
 
       # The session (prompts, replies, tool calls, the model's reasoning when it gives any) and
       # opencode's own log are what tuning the prompt needs, and they are gone with the runner
