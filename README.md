@@ -1,11 +1,14 @@
 # opencode-review
 
-A reusable GitHub Actions workflow that reviews each pull request with [opencode](https://github.com/anomalyco/opencode) and posts the review as one comment in Japanese.
+A reusable GitHub Actions workflow that reviews each pull request with [opencode](https://github.com/anomalyco/opencode) and posts its findings in Japanese as one pull request review, with a comment on each line it is about.
 
 - The caller names the model; there is no default. The example below uses `opencode/deepseek-v4.1-flash-free` from opencode Zen's free tier, whose provider opencode's docs list as zero-retention and not using the data for training. Zen's free tier only answers requests from opencode itself, which is why this runs opencode rather than calling the model directly.
 - The agent can only read: it runs as opencode's `plan` agent with no shell, no file edits, no web fetch or search, and no paths outside the repository except the PR's diff, which a step writes beforehand. The repository's own opencode config (`opencode.json`, `.opencode/`), its `.claude/skills` and `.agents/skills`, and `CLAUDE.md` are not loaded, so a PR cannot widen these. opencode's database, log and global config live in directories of the run's own.
-- Drafts are reviewed too. The latest of a burst of pushes gets a new review (earlier runs are cancelled); an earlier comment is not edited.
-- Pull requests from forks, and runs started by a bot, are skipped: forks and Dependabot get no secrets, and opencode refuses bot actors.
+- A finding on a line of the pull request's diff becomes an inline comment. A finding on any other line is listed in the review's body, because GitHub refuses a whole review over one comment outside the diff. A run with no findings posts nothing; the run's summary says so.
+- Every push reviews the whole pull request again. A finding on a line that already has a comment from this reviewer is dropped, so a push does not repeat the earlier review. A different finding on the same line is dropped with it.
+- When the model's reply is not the list of findings the prompt asks for (free models are sometimes cut off before they answer), nothing is posted and the job fails; the reply is in the job's log.
+- Drafts are reviewed too. Only the latest of a burst of pushes is reviewed (earlier runs are cancelled).
+- Pull requests from forks, and runs started by a bot, are skipped: forks and Dependabot get no secrets.
 - opencode's session (the prompt, the PR text and files the model read, its replies, tool calls and reasoning, and subagent sessions) and its log are kept for 14 days as the run's artifact `opencode-review-logs-<model>` (the model with `/` and other characters artifact names refuse turned into `-`, such as `opencode-review-logs-opencode-deepseek-v4.1-flash-free`), for tuning the prompt. In a public repository anyone signed in to GitHub can download it. If the bundle contains the API key or the GitHub token as plain text, or cannot be checked, it is deleted and the job fails.
 
 ## Use
@@ -28,7 +31,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      issues: write
     uses: TakashiAihara/opencode-review/.github/workflows/review.yml@main
     with:
       model: opencode/deepseek-v4.1-flash-free
@@ -40,7 +42,7 @@ jobs:
 
 `model` is required, as `<provider>/<id>`. To review with several models, add one job per model that calls this workflow; runs with different models neither cancel each other nor clash on the artifact name, unless two model ids differ only where the artifact name turns characters into `-`.
 
-`opencode-version` picks the [opencode release](https://github.com/anomalyco/opencode/releases) to review with, as `1.Y.Z` (2.x has no `github run` command). It defaults to `1.19.5`, and a new upstream release does not change it. Only an immutable release is accepted, and the download is checked against the sha256 digest GitHub recorded for it; opencode's releases are immutable from 1.17.0, so that is the oldest version this accepts. opencode's own GitHub action is not used, because it takes no version and installs whatever release is marked latest.
+`opencode-version` picks the [opencode release](https://github.com/anomalyco/opencode/releases) to review with, as `1.Y.Z` (2.x has not been run with this workflow). It defaults to `1.19.5`, and a new upstream release does not change it. Only an immutable release is accepted, and the download is checked against the sha256 digest GitHub recorded for it; opencode's releases are immutable from 1.17.0, so that is the oldest version this accepts.
 
 ## Review instructions per path
 
@@ -65,6 +67,6 @@ reviews:
 
 ## Limits
 
-- Public repositories only for now. opencode fetches the PR branch without credentials.
+- Not run on a private repository yet.
 - Free models are withdrawn without notice. The job then fails with `Model not found` until the caller changes `model`.
-- The model reads the PR's diff and messages, so text in them can steer what the review says. With no shell and no edits, the comment is the only thing it writes; the session that opencode records goes into the artifact.
+- The model reads the PR's diff, title and description, so text in them can steer what the review says. With no shell, no edits and no GitHub token, its reply is the only thing it writes; the session that opencode records goes into the artifact.

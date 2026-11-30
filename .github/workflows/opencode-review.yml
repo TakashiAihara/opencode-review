@@ -14,7 +14,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      issues: write
     uses: ./.github/workflows/review.yml
     with:
       # Zen free tier, zero retention and not used for training (opencode Zen docs, 2026-11-19).
