@@ -232,7 +232,8 @@ jobs:
           REPLY: ${{ runner.temp }}/opencode-review-reply.txt
           DIFF: ${{ runner.temp }}/opencode-review/pr.diff
         run: |
-          marker='<!-- opencode-review -->'
+          # Holds the model so that reviews of one PR by several models do not drop each other's findings.
+          marker="<!-- opencode-review $MODEL -->"
           extracted=$(jq -Rrs 'sub("^[^{]*\\{"; "{") | sub("\\}[^}]*$"; "}")' "$REPLY")
 
           if ! jq -e '
@@ -286,21 +287,21 @@ jobs:
             }
           ' "$DIFF" | jq -Rsc 'split("\n") | map(select(length > 0) | capture("^(?<path>.*)\\t(?<line>[0-9]+)$") | {path: .path, line: (.line | tonumber)})')
 
-          existing=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '
-            .[]
-            | select((.path | type) == "string")
-            | select((.line | type) == "number")
-            | select((has("position") and (.position == null)) | not)
-            | select((.body | type) == "string")
-            | select(.body | contains("<!-- opencode-review -->"))
-            | {path: .path, line: .line}
-            | @json
-          ')
-          if [ -n "$existing" ]; then
-            existing_json=$(printf '%s\n' "$existing" | jq -sc .)
-          else
-            existing_json='[]'
-          fi
+          # What this reviewer already said: its inline comments that are not outdated, and the
+          # findings off the diff that its earlier reviews list in their bodies. The marker is
+          # matched here, not in gh's filter, which takes no arguments.
+          # shortcut: a finding's own text holding a "- `path:line` " item is read as one more
+          # earlier finding; give the list a stricter form if that ever drops a real one.
+          comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[] | {path, line, body, outdated: (has("position") and .position == null)} | @json')
+          reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[] | {body} | @json')
+          existing_json=$(jq -sc --arg marker "$marker" '
+            map(
+              select((.body // "") | contains($marker))
+              | if has("path") then select(.line != null and (.outdated | not)) | {path, line}
+                else .body | scan("- `([^`\\n]+):([0-9]+)` ") | {path: .[0], line: (.[1] | tonumber)}
+                end
+            )
+          ' <<< "$comments"$'\n'"$reviews")
 
           # Process substitution keeps a large diff out of argv, where one argument has a size limit.
           analysis=$(jq -nc \
@@ -365,7 +366,7 @@ jobs:
           if [ "$total" = 0 ]; then
             printf '%s %s 指摘なし\n' "${HEAD_SHA:0:7}" "$MODEL" >> "$GITHUB_STEP_SUMMARY"
           else
-            printf '%s %s 行コメント %s 件 / diff の外 %s 件 / 既出で省略 %s 件\n'"${HEAD_SHA:0:7}" "$MODEL" "$inline_count" "$offdiff_count" "$repeated_count" >> "$GITHUB_STEP_SUMMARY"
+            printf '%s %s 行コメント %s 件 / diff の外 %s 件 / 既出で省略 %s 件\n' "${HEAD_SHA:0:7}" "$MODEL" "$inline_count" "$offdiff_count" "$repeated_count" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           [ "$remaining_count" != 0 ] || exit 0
