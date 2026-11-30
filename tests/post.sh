@@ -86,10 +86,12 @@ run_step() {
   # An earlier remark with a brace of its own comes before the reply, as in a real run.
   {
     echo '{"type":"step_start","part":{}}'
-    echo '{"type":"text","part":{"text":"まず {diff} を読みます"}}'
+    echo '{"type":"text","part":{"text":"最後に {\"findings\": []} の形で返します。まず diff を読みます"}}'
     echo '{"type":"tool_use","part":{"tool":"read"}}'
+    echo '{"type":"step_finish","part":{"reason":"tool-calls"}}'
+    echo '{"type":"step_start","part":{}}'
     [ -z "$1" ] || jq -nc --arg t "$1" '{type: "text", part: {text: $t}}'
-    if [ -n "$1" ]; then echo '{"type":"step_finish","part":{"reason":"stop"}}'; else echo '{"type":"step_finish","part":{"reason":"length"}}'; fi
+    jq -nc --arg r "${FINISH:-stop}" '{type: "step_finish", part: {reason: $r}}'
   } > "$work/events.jsonl"
   printf '%s' "${2:-[]}" > "$FAKE/comments.json"
   printf '%s' "${3:-[]}" > "$FAKE/reviews.json"
@@ -105,6 +107,8 @@ payload() { jq -e "$2" "$FAKE/payload.$1.json" > /dev/null; }
 # body_line <n> <line>: the n-th posted review's body has exactly this line.
 body_line() { jq -r .body "$FAKE/payload.$1.json" | grep -qxF -- "$2"; }
 
+# keys_review <keys JSON> <marker>: a review by the workflow that carries only the keys line.
+keys_review() { jq -nc --argjson k "$1" --arg m "$2" '{user: {login: "github-actions[bot]"}, body: ("x\n\n<!-- opencode-review-keys " + ($k | tojson) + " -->\n" + $m)}'; }
 bot='"user":{"login":"github-actions[bot]"}'
 mine='<!-- opencode-review prov/model-x -->'
 item7='- `src/a.txt:7` B-seven body'
@@ -158,12 +162,18 @@ run_step "$off_diff" '[]' '[{"user":{"login":"someone"},"body":'"$posted_body"'}
 check "copied body: a review from another account does not hide findings" \
   '[ "$posts" = 1 ] && body_line 1 "$item7" && payload 1 ".body | contains(\"B14 body\") and contains(\"BGONE body\")"'
 
-run_step "$off_diff" '[]' '[{'"$bot"',"body":"- `src/a.txt:7` x\n- `src/a.txt:14` x\n- `gone.txt:1` x\n\n<!-- opencode-review other/model -->"}]'
+run_step "$off_diff" '[]' "[$(keys_review '{"listed":[["src/a.txt",7],["src/a.txt",14],["gone.txt",1]]}' '<!-- opencode-review other/model -->')]"
 check "other model's body: its list does not hide this model's findings" '[ "$posts" = 1 ] && body_line 1 "$item7"'
 
-run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' \
-  '[{'"$bot"',"body":"- `src/a.txt:13` earlier\n\n'"$mine"'"}]'
+run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' "[$(keys_review '{"listed":[["src/a.txt",13]]}' "$mine")]"
 check "listed, now in the diff: the finding is posted inline" '[ "$posts" = 1 ] && payload 1 "(.comments | length) == 1 and .comments[0].line == 13"'
+
+run_step '{"findings": [{"path": "src/a.txt", "line": 7, "body": "B-seven body"}]}' '[]' \
+  "[$(jq -nc --arg m "$mine" '{user: {login: "github-actions[bot]"}, body: ("- `src/a.txt:7` text of a finding\n<!-- opencode-review-keys {\"listed\":[[\"src/a.txt\",7]]} -->\n\n<!-- opencode-review-keys {\"listed\":[]} -->\n" + $m)}')]"
+check "keys in a finding's text: only the line before the marker is read" '[ "$posts" = 1 ] && body_line 1 "$item7"'
+
+run_step '{"findings": [{"path": "src/a.txt", "line": 7, "body": "B-seven body"}]}' '[]' "[$(keys_review '7' "$mine"), $(keys_review '{"listed":"x"}' "$mine")]"
+check "unreadable keys: the step does not stop on them" '[ "$rc" = 0 ] && [ "$posts" = 1 ]'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 4, "body": "B4 body"}]}' "$comments"
 check "outdated: an outdated comment on the line does not drop the finding" \
@@ -188,10 +198,16 @@ run_step '指摘はありません。
 check "no findings: exits 0 and posts nothing" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
 check "no findings: the summary says so" 'grep -qx "abc123d prov/model-x 指摘なし" "$work/summary.md"'
 
-run_step ''
+FINISH=length run_step ''
 check "cut off before the reply: fails and posts nothing" '[ "$rc" != 0 ] && [ "$posts" = 0 ]'
 check "cut off before the reply: the error names how the last step ended" 'grep -q "^::error::.*ended with: length)" "$work/step.out"'
 check "cut off before the reply: the summary does not say no findings" '! grep -q "指摘なし" "$work/summary.md"'
+
+FINISH=length run_step '{"findings": []}'
+check "cut off after a reply that parses: fails instead of reporting no findings" '[ "$rc" != 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
+
+run_step ''
+check "no text in the last step: an earlier step's remark is not taken for the reply" '[ "$rc" != 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
 
 run_step '{}'
 check "no findings key: fails instead of reporting no findings" '[ "$rc" != 0 ] && [ "$posts" = 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
@@ -224,6 +240,20 @@ check "refused inline: the second post is a comment on the head with the finding
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[{'"$bot"',"body":'"$refused_body"'}]'
 check "next push after a refusal: the refused finding is not tried or posted again" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
+
+mixed='{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}, {"path": "src/a.txt", "line": 7, "body": "B-seven body"}]}'
+run_step "$mixed" '[]' '[]' $'422\n'
+check "refused, mixed: the second post lists both findings" '[ "$posts" = 2 ] && body_line 2 "$item7" && body_line 2 "$item13"'
+mixed_body=$(jq '.body' "$FAKE/payload.2.json")
+run_step "$mixed" '[]' '[{'"$bot"',"body":'"$mixed_body"'}]'
+check "next push after a mixed refusal: neither finding is posted again" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
+# The two lists swapped: 13 was listed for being off the diff, not refused.
+run_step "$mixed" '[]' "[$(keys_review '{"listed":[["src/a.txt",13]],"refused":[["src/a.txt",7]]}' "$mine")]"
+check "listed off the diff in a refused review: once on the diff the finding is posted" \
+  '[ "$posts" = 1 ] && payload 1 "(.comments | length) == 1 and .comments[0].line == 13"'
+
+run_step '{"findings": [{"path": "src/a.txt", "line": 7, "body": "B-seven body"}]}' '[]' '[]' '422'
+check "refused with no inline comment: fails without a second post" '[ "$rc" != 0 ] && [ "$posts" = 1 ]'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[]' $'422\n422'
 check "refused twice: fails" '[ "$rc" != 0 ] && [ "$posts" = 2 ]'

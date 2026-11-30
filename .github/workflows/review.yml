@@ -175,7 +175,7 @@ jobs:
         run: |
           events="$RUNNER_TEMP/opencode-review-events.jsonl"
           opencode run --format json --model "$MODEL" "$PROMPT" < /dev/null > "$events" || {
-            jq -c 'select(.type == "error")' "$events" || true
+            jq -cR 'fromjson? | objects | select(.type == "error")' "$events" || true
             exit 1
           }
         env:
@@ -245,20 +245,21 @@ jobs:
         run: |
           # Holds the model so that reviews of one PR by several models do not drop each other's findings.
           marker="<!-- opencode-review $MODEL -->"
-          reply=$(jq -rRn '[inputs | fromjson? | objects | select(.type == "text") | .part.text] | last // ""' "$EVENTS")
+          # Only text of the last step is the reply; a remark from a step before it is not.
+          reply=$(jq -rRn '[inputs | fromjson? | objects] | (map(.type) | rindex("step_start") // 0) as $i | [.[$i:][] | select(.type == "text") | .part.text] | last // ""' "$EVENTS")
+          # "length" is a model that spent its output limit: what it wrote until then is not a
+          # finished reply, and opencode still exits 0 (1.19.5).
+          reason=$(jq -rRn '[inputs | fromjson? | objects | select(.type == "step_finish") | .part.reason | strings] | last // "unknown"' "$EVENTS")
           extracted=$(jq -Rrs 'sub("^[^{]*\\{"; "{") | sub("\\}[^}]*$"; "}")' <<< "$reply")
 
-          if ! jq -es '
+          if [ "$reason" = length ] || ! jq -es '
             length == 1 and (.[0]
               | type == "object"
               and (.findings | type) == "array"
               and all(.findings[]; (.path | type) == "string" and (.line | type) == "number" and (.body | type) == "string"))
           ' <<< "$extracted" > /dev/null 2>&1; then
-            # Not posted: a model cut off at its output limit leaves only its opening remark
-            # here and opencode still exits 0 (1.19.5), so the text is not known to be a review.
+            # Not posted: the text is not known to be a review.
             printf '%s %s の返答が指摘の形でないため投稿していない\n' "${HEAD_SHA:0:7}" "$MODEL" >> "$GITHUB_STEP_SUMMARY"
-            # "length" is a model that spent its output limit before replying.
-            reason=$(jq -rRn '[inputs | fromjson? | objects | select(.type == "step_finish") | .part.reason | strings] | last // "unknown"' "$EVENTS")
             echo "::error::The reply is not the findings JSON the prompt asks for (the last step ended with: ${reason//[^a-z_-]/}); nothing was posted. The reply:"
             # The PR's text can steer the reply, and a line of it starting with :: would
             # otherwise run as a workflow command.
@@ -315,16 +316,18 @@ jobs:
           # otherwise hide findings. The marker has to end the text, where this step puts it:
           # a finding's own text can quote another model's. It is matched here, not in gh's
           # filter, which takes no arguments.
-          # shortcut: a finding's own text holding a "- `path:line` " item is read as one more
-          # earlier finding; give the list a stricter form if that ever drops a real one.
+          # The lines a review lists in its body are read from the JSON this step leaves on the
+          # line before the marker, not from the list a person reads, which holds model text.
           comments=$(gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[] | {path, line, body, user: .user.login, outdated: (has("position") and .position == null)} | @json')
           reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[] | {body, user: .user.login} | @json')
           existing_json=$(jq -sc --arg marker "$marker" '
             map(
-              select(.user == "github-actions[bot]" and ((.body // "") | rtrimstr("<!-- inline refused -->") | endswith($marker)))
+              select(.user == "github-actions[bot]" and ((.body // "") | endswith($marker)))
               | if has("path") then select(.line != null and (.outdated | not)) | {path, line}
-                else (.body | contains("<!-- inline refused -->")) as $refused
-                  | .body | scan("- `([^`\\n]+):([0-9]+)` ") | {path: .[0], line: (.[1] | tonumber), listed: true, refused: $refused}
+                else ([.body | rtrimstr("\n" + $marker) | split("\n") | last
+                       | ltrimstr("<!-- opencode-review-keys ") | rtrimstr(" -->") | fromjson? | objects] | first // {}) as $keys
+                  | ((($keys.listed | arrays) // [])[] | arrays | {path: .[0], line: .[1], listed: true}),
+                    ((($keys.refused | arrays) // [])[] | arrays | {path: .[0], line: .[1], listed: true, refused: true})
                 end
             )
           ' <<< "$comments"$'\n'"$reviews")
@@ -348,7 +351,7 @@ jobs:
             | ($existing_data | map(select(.refused) | {key: key, value: true}) | from_entries) as $refused
             # A line an earlier body listed for being off the diff is skipped only while it
             # still is: once it is on the diff the finding belongs on the line. A line listed
-            # because GitHub refused the inline comments stays skipped, or every push would be
+            # because GitHub refused its inline comment stays skipped, or every push would be
             # refused and listed again.
             | [
                 $reply_data.findings[]
@@ -360,12 +363,11 @@ jobs:
             | ($remaining | map(select(.inline))) as $inline
             | ($remaining | map(select(.inline | not))) as $offdiff
             | ("`" + $model + "` のレビュー") as $title
-            | (if ($offdiff | length) == 0 then
-                $title + "\n\n" + $marker
-              else
-                $title + "\n\ndiff の外の行への指摘:\n" + ($offdiff | map(item) | join("\n")) + "\n\n" + $marker
-              end) as $body
-            | ($title + "\n\n指摘:\n" + ($remaining | map(item) | join("\n")) + "\n\n" + $marker + "<!-- inline refused -->") as $fallback_body
+            | ($title + (if ($offdiff | length) == 0 then "" else "\n\ndiff の外の行への指摘:\n" + ($offdiff | map(item) | join("\n")) end)) as $head_part
+            | ($offdiff | map([.path, .line])) as $offkeys
+            | ($head_part + "\n\n<!-- opencode-review-keys " + ({listed: $offkeys} | tojson) + " -->\n" + $marker) as $body
+            | ($head_part + "\n\nGitHub が行コメントを受け付けなかった指摘:\n" + ($inline | map(item) | join("\n"))
+                + "\n\n<!-- opencode-review-keys " + ({listed: $offkeys, refused: ($inline | map([.path, .line]))} | tojson) + " -->\n" + $marker) as $fallback_body
             | {
                 total: ($reply_data.findings | length),
                 remaining: ($remaining | length),
@@ -412,7 +414,8 @@ jobs:
             # Only a refusal is answered with a second post: after any other failure the first
             # review may have been posted. gh prints the status of a refused request as
             # "(HTTP 422)".
-            grep -q 'HTTP 422' "$err" || exit 1
+            # With no inline comment in it, a second post would be the same review.
+            grep -q 'HTTP 422' "$err" && [ "$inline_count" != 0 ] || exit 1
             echo "::warning::GitHub refused the inline comments; the findings go in the review body instead."
             printf '%s' "$fallback" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input -
             summary="${HEAD_SHA:0:7} $MODEL GitHub が行コメントを受け付けず、$remaining_count 件を review の本文に並べた"
