@@ -246,7 +246,9 @@ jobs:
           # Holds the model so that reviews of one PR by several models do not drop each other's findings.
           marker="<!-- opencode-review $MODEL -->"
           # One comment for each PR and model says what the last run did. It is rewritten, so a
-          # run with nothing to say adds nothing to the conversation.
+          # run with nothing to say adds nothing to the conversation. Failing to write it fails
+          # the job even after the review is posted: a comment left at an older result would
+          # pass for this run's.
           status_marker="<!-- opencode-review-status $MODEL -->"
           report() {
             echo "$1" >> "$GITHUB_STEP_SUMMARY"
@@ -261,20 +263,21 @@ jobs:
             fi
           }
           # Only text of the last step is the reply; a remark from a step before it is not.
-          reply=$(jq -rRn '[inputs | fromjson? | objects] | (map(.type) | rindex("step_start") // 0) as $i | [.[$i:][] | select(.type == "text") | .part.text] | last // ""' "$EVENTS")
-          # "length" is a model that spent its output limit: what it wrote until then is not a
-          # finished reply, and opencode still exits 0 (1.19.5).
-          reason=$(jq -rRn '[inputs | fromjson? | objects | select(.type == "step_finish") | .part.reason | strings] | last // "unknown"' "$EVENTS")
+          reply=$(jq -rRn '[inputs | fromjson? | objects] | (map(.type) | rindex("step_start")) as $i | [.[$i:][] | select(.type == "text") | .part.text] | last // ""' "$EVENTS")
+          # How the last step ended. "length" is a model that spent its output limit, and after
+          # the others below it did not finish a reply either; opencode still exits 0 (1.19.5).
+          reason=$(jq -rRn '[inputs | fromjson? | objects] | (map(.type) | rindex("step_start")) as $i | [.[$i:][] | select(.type == "step_finish") | .part.reason | strings] | last // "unknown"' "$EVENTS")
+          case "$reason" in length|tool-calls|content-filter|error) unfinished=1 ;; *) unfinished= ;; esac
           extracted=$(jq -Rrs 'sub("^[^{]*\\{"; "{") | sub("\\}[^}]*$"; "}")' <<< "$reply")
 
-          if [ "$reason" = length ] || ! jq -es '
+          if [ -n "$unfinished" ] || ! jq -es '
             length == 1 and (.[0]
               | type == "object"
               and (.findings | type) == "array"
               and all(.findings[]; (.path | type) == "string" and (.line | type) == "number" and (.body | type) == "string"))
           ' <<< "$extracted" > /dev/null 2>&1; then
             # Not posted: the text is not known to be a review.
-            echo "::error::The reply is not the findings JSON the prompt asks for (the last step ended with: ${reason//[^a-z_-]/}); nothing was posted. The reply:"
+            echo "::error::The reply is not the findings JSON the prompt asks for (the last step ended with: ${reason//[^a-z_-]/}); no review was posted. The reply:"
             # The PR's text can steer the reply, and a line of it starting with :: would
             # otherwise run as a workflow command.
             token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -339,7 +342,7 @@ jobs:
             map(
               select(.user == "github-actions[bot]" and ((.body // "") | endswith($marker)))
               | if has("path") then select(.line != null and (.outdated | not)) | {path, line}
-                else ([.body | rtrimstr("\n" + $marker) | split("\n") | last
+                else ([.body | gsub("\r"; "") | rtrimstr("\n" + $marker) | split("\n") | last
                        | ltrimstr("<!-- opencode-review-keys ") | rtrimstr(" -->") | fromjson? | objects] | first // {}) as $keys
                   | ((($keys.listed | arrays) // [])[] | arrays | {path: .[0], line: .[1], listed: true}),
                     ((($keys.refused | arrays) // [])[] | arrays | {path: .[0], line: .[1], listed: true, refused: true})

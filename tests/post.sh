@@ -174,6 +174,9 @@ off_diff='{"findings": [
 run_step "$off_diff" '[]' '[{'"$bot"',"body":'"$posted_body"'}, {'"$bot"',"body":null}]'
 check "next push: findings the last review listed in its body are not posted again" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
 
+run_step "$off_diff" '[]' '[{'"$bot"',"body":'"$(jq 'gsub("\n"; "\r\n")' <<< "$posted_body")"'}]'
+check "next push, body stored with CRLF: the listed findings are still not posted again" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
+
 run_step "$off_diff" '[]' '[{"user":{"login":"someone"},"body":'"$posted_body"'}]'
 check "copied body: a review from another account does not hide findings" \
   '[ "$posts" = 1 ] && body_line 1 "$item7" && payload 1 ".body | contains(\"B14 body\") and contains(\"BGONE body\")"'
@@ -230,6 +233,9 @@ run_step '{"findings": []}' '[]' '[]' '' '[{"id":66,"user":{"login":"someone"},"
 check "status exists: this model's own comment is rewritten, not another account's or another model's" \
   'grep -q "PATCH.*repos/o/r/issues/comments/55" "$FAKE/status_call" && jq -e ".body | startswith(\"abc123d prov/model-x 指摘なし\")" "$FAKE/status.json" > /dev/null'
 check "status exists: the conversation is read through every page" 'grep -q "^api'$'\t''--paginate'$'\t''repos/o/r/issues/7/comments'$'\t''" "$FAKE/calls"'
+
+FINISH=tool-calls run_step '{"findings": []}'
+check "last step ended in a tool call: fails instead of reporting no findings" '[ "$rc" != 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
 
 run_step ''
 check "no text in the last step: an earlier step's remark is not taken for the reply" '[ "$rc" != 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
