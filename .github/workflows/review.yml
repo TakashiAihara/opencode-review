@@ -30,7 +30,8 @@ jobs:
   review:
     # Fork PRs get no secrets, so the run could only fail. pull_request_target is not used
     # because it would hand the secret to code from the fork. A run started by Dependabot
-    # gets no Actions secrets either; a person pushing to a bot's PR still gets a review.
+    # gets no Actions secrets either, and other bots stay skipped as they were when opencode
+    # refused them; a person pushing to a bot's PR still gets a review.
     # pull_request only: a pull_request_target caller would run this with the secret on a
     # fork's PR.
     if: >-
@@ -169,7 +170,14 @@ jobs:
       # last reply, so the events are kept apart as JSON. stdin is /dev/null because opencode run
       # waits on an open one without printing anything (1.19.5).
       - name: Review with opencode
-        run: opencode run --format json --model "$MODEL" "$PROMPT" < /dev/null > "$RUNNER_TEMP/opencode-review-events.jsonl"
+        # In this format opencode reports an error only as an event, which the redirect keeps
+        # out of the log.
+        run: |
+          events="$RUNNER_TEMP/opencode-review-events.jsonl"
+          opencode run --format json --model "$MODEL" "$PROMPT" < /dev/null > "$events" || {
+            jq -c 'select(.type == "error")' "$events" || true
+            exit 1
+          }
         env:
           # opencode keeps its database and log under the data directory and reads a global
           # config from the config directory. Directories of this run's own let the collect
@@ -232,6 +240,8 @@ jobs:
           MODEL: ${{ inputs.model }}
           EVENTS: ${{ runner.temp }}/opencode-review-events.jsonl
           DIFF: ${{ runner.temp }}/opencode-review/pr.diff
+        # Named so the script runs with pipefail; the default shell has only -e.
+        shell: bash
         run: |
           # Holds the model so that reviews of one PR by several models do not drop each other's findings.
           marker="<!-- opencode-review $MODEL -->"
@@ -247,7 +257,9 @@ jobs:
             # Not posted: a model cut off at its output limit leaves only its opening remark
             # here and opencode still exits 0 (1.19.5), so the text is not known to be a review.
             printf '%s %s の返答が指摘の形でないため投稿していない\n' "${HEAD_SHA:0:7}" "$MODEL" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::The reply is not the findings JSON the prompt asks for; nothing was posted. The reply:"
+            # "length" is a model that spent its output limit before replying.
+            reason=$(jq -rRn '[inputs | fromjson? | objects | select(.type == "step_finish") | .part.reason | strings] | last // "unknown"' "$EVENTS")
+            echo "::error::The reply is not the findings JSON the prompt asks for (the last step ended with: ${reason//[^a-z_-]/}); nothing was posted. The reply:"
             # The PR's text can steer the reply, and a line of it starting with :: would
             # otherwise run as a workflow command.
             token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -298,9 +310,10 @@ jobs:
           ' "$DIFF" | jq -Rsc 'split("\n") | map(select(length > 0) | capture("^(?<path>.*)\\t(?<line>[0-9]+)$") | {path: .path, line: (.line | tonumber)})')
 
           # What this reviewer already said: its inline comments that are not outdated, and the
-          # findings off the diff that its earlier reviews list in their bodies. Only what the
-          # workflow's own token posted counts: anyone can comment on a public PR, and a copied
-          # marker would otherwise hide findings. The marker is matched here, not in gh's
+          # findings that its earlier reviews list in their bodies. Only what a workflow token
+          # posted counts: anyone can comment on a public PR, and a copied marker would
+          # otherwise hide findings. The marker has to end the text, where this step puts it:
+          # a finding's own text can quote another model's. It is matched here, not in gh's
           # filter, which takes no arguments.
           # shortcut: a finding's own text holding a "- `path:line` " item is read as one more
           # earlier finding; give the list a stricter form if that ever drops a real one.
@@ -308,9 +321,10 @@ jobs:
           reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[] | {body, user: .user.login} | @json')
           existing_json=$(jq -sc --arg marker "$marker" '
             map(
-              select(.user == "github-actions[bot]" and ((.body // "") | contains($marker)))
+              select(.user == "github-actions[bot]" and ((.body // "") | rtrimstr("<!-- inline refused -->") | endswith($marker)))
               | if has("path") then select(.line != null and (.outdated | not)) | {path, line}
-                else .body | scan("- `([^`\\n]+):([0-9]+)` ") | {path: .[0], line: (.[1] | tonumber), listed: true}
+                else (.body | contains("<!-- inline refused -->")) as $refused
+                  | .body | scan("- `([^`\\n]+):([0-9]+)` ") | {path: .[0], line: (.[1] | tonumber), listed: true, refused: $refused}
                 end
             )
           ' <<< "$comments"$'\n'"$reviews")
@@ -331,13 +345,16 @@ jobs:
             | ($diff_data | map({key: key, value: true}) | from_entries) as $ondiff
             | ($existing_data | map(select(.listed | not) | {key: key, value: true}) | from_entries) as $commented
             | ($existing_data | map(select(.listed) | {key: key, value: true}) | from_entries) as $listed
-            # A line an earlier body listed is skipped only while it is still off the diff: once
-            # the PR changes that line, what is there is new code.
+            | ($existing_data | map(select(.refused) | {key: key, value: true}) | from_entries) as $refused
+            # A line an earlier body listed for being off the diff is skipped only while it
+            # still is: once it is on the diff the finding belongs on the line. A line listed
+            # because GitHub refused the inline comments stays skipped, or every push would be
+            # refused and listed again.
             | [
                 $reply_data.findings[]
                 | . as $f
                 | ($ondiff[($f | key)] // false) as $on
-                | select((($commented[($f | key)] // false) or (($on | not) and ($listed[($f | key)] // false))) | not)
+                | select((($commented[($f | key)] // false) or ($refused[($f | key)] // false) or (($on | not) and ($listed[($f | key)] // false))) | not)
                 | $f + {inline: $on}
               ] as $remaining
             | ($remaining | map(select(.inline))) as $inline
@@ -348,7 +365,7 @@ jobs:
               else
                 $title + "\n\ndiff の外の行への指摘:\n" + ($offdiff | map(item) | join("\n")) + "\n\n" + $marker
               end) as $body
-            | ($title + "\n\n指摘:\n" + ($remaining | map(item) | join("\n")) + "\n\n" + $marker) as $fallback_body
+            | ($title + "\n\n指摘:\n" + ($remaining | map(item) | join("\n")) + "\n\n" + $marker + "<!-- inline refused -->") as $fallback_body
             | {
                 total: ($reply_data.findings | length),
                 remaining: ($remaining | length),
@@ -393,7 +410,8 @@ jobs:
           if ! printf '%s' "$payload" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input - 2> "$err"; then
             cat "$err" >&2
             # Only a refusal is answered with a second post: after any other failure the first
-            # review may have been posted.
+            # review may have been posted. gh prints the status of a refused request as
+            # "(HTTP 422)".
             grep -q 'HTTP 422' "$err" || exit 1
             echo "::warning::GitHub refused the inline comments; the findings go in the review body instead."
             printf '%s' "$fallback" | gh api -X POST "repos/$REPO/pulls/$PR/reviews" --input -

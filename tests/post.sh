@@ -9,6 +9,8 @@ trap 'rm -rf "$work"' EXIT
 yq '.jobs.review.steps[] | select(.name == "Post the review") | .run' "$root/.github/workflows/review.yml" > "$work/step.sh"
 [ "$(cat "$work/step.sh")" != null ] && [ -s "$work/step.sh" ] || { echo "no 'Post the review' step in review.yml"; exit 1; }
 
+[ "$(yq '.jobs.review.steps[] | select(.name == "Post the review") | .shell' "$root/.github/workflows/review.yml")" = bash ] || { echo "the step must name shell: bash, which runs it with pipefail as this test does"; exit 1; }
+
 mkdir "$work/bin"
 cat > "$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -87,7 +89,7 @@ run_step() {
     echo '{"type":"text","part":{"text":"まず {diff} を読みます"}}'
     echo '{"type":"tool_use","part":{"tool":"read"}}'
     [ -z "$1" ] || jq -nc --arg t "$1" '{type: "text", part: {text: $t}}'
-    echo '{"type":"step_finish","part":{}}'
+    if [ -n "$1" ]; then echo '{"type":"step_finish","part":{"reason":"stop"}}'; else echo '{"type":"step_finish","part":{"reason":"length"}}'; fi
   } > "$work/events.jsonl"
   printf '%s' "${2:-[]}" > "$FAKE/comments.json"
   printf '%s' "${3:-[]}" > "$FAKE/reviews.json"
@@ -107,11 +109,11 @@ bot='"user":{"login":"github-actions[bot]"}'
 mine='<!-- opencode-review prov/model-x -->'
 item7='- `src/a.txt:7` B-seven body'
 item13='- `src/a.txt:13` B13 body'
-comments='[{'$bot',"path":"src/a.txt","line":2,"body":"old '$mine'"},
-  {'$bot',"path":"src/a.txt","line":13,"body":"from another model <!-- opencode-review other/model -->"},
+comments='[{'"$bot"',"path":"src/a.txt","line":2,"body":"old '$mine'"},
+  {'"$bot"',"path":"src/a.txt","line":13,"body":"from another model <!-- opencode-review other/model -->"},
   {"user":{"login":"someone"},"path":"src/a.txt","line":13,"body":"copied marker '$mine'"},
-  {'$bot',"path":"src/a.txt","line":4,"body":"outdated '$mine'","position":null},
-  {'$bot',"path":"src/a.txt","line":null,"body":"outdated '$mine'"}]'
+  {'"$bot"',"path":"src/a.txt","line":4,"body":"outdated '$mine'","position":null},
+  {'"$bot"',"path":"src/a.txt","line":null,"body":"outdated '$mine'"}]'
 
 run_step 'ここまで見ました。
 ```json
@@ -149,18 +151,18 @@ off_diff='{"findings": [
   {"path": "src/a.txt", "line": 14, "body": "B14 body"},
   {"path": "gone.txt", "line": 1, "body": "BGONE body"}
 ]}'
-run_step "$off_diff" '[]' '[{'$bot',"body":'"$posted_body"'}, {'$bot',"body":null}]'
+run_step "$off_diff" '[]' '[{'"$bot"',"body":'"$posted_body"'}, {'"$bot"',"body":null}]'
 check "next push: findings the last review listed in its body are not posted again" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
 
 run_step "$off_diff" '[]' '[{"user":{"login":"someone"},"body":'"$posted_body"'}]'
 check "copied body: a review from another account does not hide findings" \
   '[ "$posts" = 1 ] && body_line 1 "$item7" && payload 1 ".body | contains(\"B14 body\") and contains(\"BGONE body\")"'
 
-run_step "$off_diff" '[]' '[{'$bot',"body":"- `src/a.txt:7` x\n- `src/a.txt:14` x\n- `gone.txt:1` x\n\n<!-- opencode-review other/model -->"}]'
+run_step "$off_diff" '[]' '[{'"$bot"',"body":"- `src/a.txt:7` x\n- `src/a.txt:14` x\n- `gone.txt:1` x\n\n<!-- opencode-review other/model -->"}]'
 check "other model's body: its list does not hide this model's findings" '[ "$posts" = 1 ] && body_line 1 "$item7"'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' \
-  '[{'$bot',"body":"- `src/a.txt:13` earlier\n\n'"$mine"'"}]'
+  '[{'"$bot"',"body":"- `src/a.txt:13` earlier\n\n'"$mine"'"}]'
 check "listed, now in the diff: the finding is posted inline" '[ "$posts" = 1 ] && payload 1 "(.comments | length) == 1 and .comments[0].line == 13"'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 4, "body": "B4 body"}]}' "$comments"
@@ -170,6 +172,10 @@ check "outdated: an outdated comment on the line does not drop the finding" \
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' "$comments"
 check "same line: another model's comment and a copied marker do not drop the finding" \
   '[ "$posts" = 1 ] && payload 1 "(.comments | length) == 1 and .comments[0].line == 13"'
+
+run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' \
+  '[{'"$bot"',"path":"src/a.txt","line":13,"body":"quotes '"$mine"' in its text\n\n<!-- opencode-review other/model -->"}]'
+check "quoted marker: another model's comment that quotes this marker does not drop the finding" '[ "$posts" = 1 ]'
 
 run_step '{"findings": [{"path": "dir/my file.txt", "line": 1, "body": "BSPACE body"}]}'
 check "path with a space: the finding is inline" '[ "$posts" = 1 ] && payload 1 "(.comments | length) == 1 and .comments[0].path == \"dir/my file.txt\""'
@@ -184,6 +190,7 @@ check "no findings: the summary says so" 'grep -qx "abc123d prov/model-x 指摘�
 
 run_step ''
 check "cut off before the reply: fails and posts nothing" '[ "$rc" != 0 ] && [ "$posts" = 0 ]'
+check "cut off before the reply: the error names how the last step ended" 'grep -q "^::error::.*ended with: length)" "$work/step.out"'
 check "cut off before the reply: the summary does not say no findings" '! grep -q "指摘なし" "$work/summary.md"'
 
 run_step '{}'
@@ -201,15 +208,22 @@ run_step 'レビュー本文です {壊れた JSON
 check "unparsable: fails and posts nothing" '[ "$rc" != 0 ] && [ "$posts" = 0 ]'
 check "unparsable: the reply is in the log, after one stop-commands line" \
   '[ "$(grep -c "^::stop-commands::[0-9a-f]\{32\}$" "$work/step.out")" = 1 ] && sed -n "/^::stop-commands::/,\$p" "$work/step.out" | grep -q "^::error::planted$"'
+check "unparsable: commands are resumed with the same token on the last line" \
+  '[ "$(tail -n 1 "$work/step.out")" = "::$(sed -n "s/^::stop-commands:://p" "$work/step.out")::" ]'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": "13", "body": "BSTR body"}]}'
 check "wrong shape: fails and posts nothing" '[ "$rc" != 0 ] && [ "$posts" = 0 ]'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[]' $'422\n'
 check "refused inline: exits 0 after a second post" '[ "$rc" = 0 ] && [ "$posts" = 2 ]'
+check "refused inline: the refusal is in the log" 'grep -q "HTTP 422" "$work/step.out"'
+refused_body=$(jq '.body' "$FAKE/payload.2.json")
 check "refused inline: the summary says the findings went to the body" 'grep -qx "abc123d prov/model-x GitHub が行コメントを受け付けず、1 件を review の本文に並べた" "$work/summary.md"'
 check "refused inline: the second post is a comment on the head with the finding in the body and no inline comment" \
   'payload 2 ".commit_id == \"abc123def\" and .event == \"COMMENT\" and ((.comments // []) | length) == 0" && body_line 2 "$item13"'
+
+run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[{'"$bot"',"body":'"$refused_body"'}]'
+check "next push after a refusal: the refused finding is not tried or posted again" '[ "$rc" = 0 ] && [ "$posts" = 0 ]'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[]' $'422\n422'
 check "refused twice: fails" '[ "$rc" != 0 ] && [ "$posts" = 2 ]'
