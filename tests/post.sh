@@ -27,6 +27,14 @@ while [ $# -gt 0 ]; do
     *) shift ;;
   esac
 done
+# The status comment is kept apart from the reviews: created through the issue's comments,
+# rewritten through the comment's own id.
+case "$method $args" in
+  "POST "*issues/7/comments*|"PATCH "*issues/comments/*)
+    cat > "$FAKE/status.json"
+    echo "$args" > "$FAKE/status_call"
+    exit 0 ;;
+esac
 if [ "$method" = POST ]; then
   n=$(($(cat "$FAKE/posts") + 1)); echo "$n" > "$FAKE/posts"
   if [ -z "$input" ] || [ "$input" = - ]; then cat > "$FAKE/payload.$n.json"; else cp "$input" "$FAKE/payload.$n.json"; fi
@@ -35,7 +43,11 @@ if [ "$method" = POST ]; then
   echo "gh: refused (HTTP $status)" >&2
   exit 1
 fi
-case "$args" in *pulls/7/reviews*) src="$FAKE/reviews.json" ;; *) src="$FAKE/comments.json" ;; esac
+case "$args" in
+  *pulls/7/reviews*) src="$FAKE/reviews.json" ;;
+  *issues/7/comments*) src="$FAKE/issue_comments.json" ;;
+  *) src="$FAKE/comments.json" ;;
+esac
 if [ -n "$filter" ]; then jq -r "$filter" "$src"; else cat "$src"; fi
 EOF
 chmod +x "$work/bin/gh"
@@ -78,7 +90,7 @@ check() { if eval "$2"; then ok "$1"; else ng "$1"; fi; }
 
 # run_step <the model's last reply; empty for a run cut off before it> [review comments on the
 #          PR as JSON] [reviews on the PR as JSON] [HTTP status each POST fails with, one per
-#          line; an empty line succeeds]
+#          line; an empty line succeeds] [comments on the PR's conversation as JSON]
 run_step() {
   export FAKE="$work/fake"
   rm -rf "$FAKE"; mkdir "$FAKE"
@@ -96,6 +108,7 @@ run_step() {
   printf '%s' "${2:-[]}" > "$FAKE/comments.json"
   printf '%s' "${3:-[]}" > "$FAKE/reviews.json"
   printf '%s' "${4:-}" > "$FAKE/post_rc"
+  printf '%s' "${5:-[]}" > "$FAKE/issue_comments.json"
   : > "$work/summary.md"
   rc=0
   PATH="$work/bin:$PATH" GH_TOKEN=t REPO=o/r PR=7 HEAD_SHA=abc123def MODEL=prov/model-x \
@@ -148,6 +161,9 @@ check "findings: the body names the model" 'payload 1 ".body | contains(\"prov/m
 check "findings: a line this reviewer already commented on is dropped" '! grep -q "B2 body" "$FAKE/payload.1.json"'
 check "findings: the summary has the head, the model and the counts" \
   'grep -qx "abc123d prov/model-x 行コメント 1 件 / diff の外 3 件 / 既出で省略 1 件" "$work/summary.md"'
+check "findings: with no status comment yet, one is created on the PR" 'grep -q "POST.*repos/o/r/issues/7/comments" "$FAKE/status_call"'
+check "findings: the status comment is the summary line and its marker" \
+  '[ "$(jq -r .body "$FAKE/status.json")" = "abc123d prov/model-x 行コメント 1 件 / diff の外 3 件 / 既出で省略 1 件"$'"'"'\n\n'"'"'"<!-- opencode-review-status prov/model-x -->" ]'
 posted_body=$(jq '.body' "$FAKE/payload.1.json")
 
 off_diff='{"findings": [
@@ -206,6 +222,15 @@ check "cut off before the reply: the summary does not say no findings" '! grep -
 FINISH=length run_step '{"findings": []}'
 check "cut off after a reply that parses: fails instead of reporting no findings" '[ "$rc" != 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
 
+status_mine='<!-- opencode-review-status prov/model-x -->'
+run_step '{"findings": []}' '[]' '[]' '' '[{"id":66,"user":{"login":"someone"},"body":"copied\n\n'"$status_mine"'"},
+  {"id":77,"user":{"login":"github-actions[bot]"},"body":"old\n\n<!-- opencode-review-status other/model -->"},
+  {"id":55,"user":{"login":"github-actions[bot]"},"body":"old\n\n'"$status_mine"'"},
+  {"id":88,"user":{"login":"github-actions[bot]"},"body":null}]'
+check "status exists: this model's own comment is rewritten, not another account's or another model's" \
+  'grep -q "PATCH.*repos/o/r/issues/comments/55" "$FAKE/status_call" && jq -e ".body | startswith(\"abc123d prov/model-x 指摘なし\")" "$FAKE/status.json" > /dev/null'
+check "status exists: the conversation is read through every page" 'grep -q "^api'$'\t''--paginate'$'\t''repos/o/r/issues/7/comments'$'\t''" "$FAKE/calls"'
+
 run_step ''
 check "no text in the last step: an earlier step's remark is not taken for the reply" '[ "$rc" != 0 ] && ! grep -q "指摘なし" "$work/summary.md"'
 
@@ -222,6 +247,7 @@ check "two JSON values: fails instead of taking one of them" '[ "$rc" != 0 ] && 
 run_step 'レビュー本文です {壊れた JSON
 ::error::planted'
 check "unparsable: fails and posts nothing" '[ "$rc" != 0 ] && [ "$posts" = 0 ]'
+check "unparsable: the status comment says nothing was posted" 'jq -e ".body | contains(\"投稿していない\")" "$FAKE/status.json" > /dev/null'
 check "unparsable: the reply is in the log, after one stop-commands line" \
   '[ "$(grep -c "^::stop-commands::[0-9a-f]\{32\}$" "$work/step.out")" = 1 ] && sed -n "/^::stop-commands::/,\$p" "$work/step.out" | grep -q "^::error::planted$"'
 check "unparsable: commands are resumed with the same token on the last line" \
@@ -257,7 +283,7 @@ check "refused with no inline comment: fails without a second post" '[ "$rc" != 
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[]' $'422\n422'
 check "refused twice: fails" '[ "$rc" != 0 ] && [ "$posts" = 2 ]'
-check "refused twice: the summary reports nothing as posted" '[ ! -s "$work/summary.md" ]'
+check "refused twice: the summary and the status comment report nothing as posted" '[ ! -s "$work/summary.md" ] && [ ! -e "$FAKE/status.json" ]'
 
 run_step '{"findings": [{"path": "src/a.txt", "line": 13, "body": "B13 body"}]}' '[]' '[]' '500'
 check "server error: fails without a second post" '[ "$rc" != 0 ] && [ "$posts" = 1 ]'
